@@ -3107,31 +3107,58 @@ def opnsense_read_file(path: str, max_bytes: int = 262144) -> dict:
 @_tool
 def opnsense_list_dhcp_leases(search: Optional[str] = None) -> dict:
     """
-    List active DHCP leases from OPNsense.
+    List DHCP leases from OPNsense (Dnsmasq).
 
-    Returns hostname, IP address, MAC address, and lease state for each client.
+    Returns hostname, IP, MAC, vendor, whether the client has a static
+    reservation, and lease expiry for each client. Phones/tablets usually have
+    no reservation, so their IP can change.
 
     Args:
-        search: Optional filter string matched against hostname, IP, or MAC.
+        search: Optional case-insensitive filter matched against hostname, IP,
+                MAC, or vendor. An IP matches exactly ("192.168.0.6" does not
+                match .64).
     """
+    # DHCP moved from ISC to Dnsmasq on 2026-11-28. The old ISC endpoint
+    # (/dhcpv4/leases/searchLease) kept answering 200 with zero rows, so this
+    # tool silently reported "no leases" for every query. The mcp-api OPNsense
+    # user gets 403 on /api/dnsmasq/leases, so read through the existing
+    # opnsense-dnsmasq api_service credential (claude-dnsmasq user) instead of
+    # widening mcp-api. GET only; that service's writes stay behind its
+    # post_allowlist. Dnsmasq ignores searchPhrase, so filter here.
     try:
-        data = _opnsense_api(
-            "POST",
-            "/dhcpv4/leases/searchLease",
-            json={"current": 1, "rowCount": 500, "searchPhrase": search or ""},
-        )
-        rows = data.get("rows", [])
-        leases = [
-            {
+        cfg = _api_svc_cfg("opnsense-dnsmasq")
+        url, headers, params, _note = _api_build_request(cfg, "/leases/search", None)
+        resp = _requests.get(url, headers=headers, params=params, timeout=15, verify=False)
+        result = _api_parse_response(cfg, resp)
+        if not result.get("ok"):
+            return {"ok": False, "error": f"Dnsmasq lease query failed: {result.get('error') or result.get('status')}"}
+        rows = (result.get("data") or {}).get("rows")
+        if not isinstance(rows, list):
+            return {"ok": False, "error": "Dnsmasq lease query returned no 'rows' list (API shape changed?)"}
+        if not rows:
+            return {"ok": False, "error": "Dnsmasq returned 0 leases. DHCP is down or no longer on Dnsmasq; "
+                                          "don't read this as 'device not on the network'."}
+        leases = []
+        for r in rows:
+            expire = r.get("expire")
+            leases.append({
                 "hostname": r.get("hostname", ""),
-                "ip": r.get("address", r.get("ip", "")),
-                "mac": r.get("mac", ""),
-                "state": r.get("state", ""),
-                "interface": r.get("if", r.get("interface", "")),
-            }
-            for r in rows
-        ]
-        return {"ok": True, "leases": leases, "count": len(leases)}
+                "ip": r.get("address", ""),
+                "mac": r.get("hwaddr", ""),
+                "vendor": r.get("mac_info", ""),
+                "reserved": bool(r.get("is_reserved")),
+                "expires": (datetime.fromtimestamp(expire, tz=timezone.utc).isoformat()
+                            if isinstance(expire, (int, float)) and expire > 0 else ""),
+                "interface": r.get("if_descr") or r.get("if", ""),
+            })
+        if search:
+            q = search.strip().lower()
+            leases = [
+                l for l in leases
+                if l["ip"] == q
+                or any(q in l[k].lower() for k in ("hostname", "mac", "vendor"))
+            ]
+        return {"ok": True, "leases": leases, "count": len(leases), "total_leases": len(rows)}
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
     except _requests.RequestException as exc:
