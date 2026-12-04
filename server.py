@@ -191,9 +191,34 @@ def _with_output_redaction(fn):
     return wrapper
 
 
+def _forbid_extra_args(name: str) -> None:
+    """Make the registered tool reject unknown arguments instead of dropping them.
+
+    FastMCP builds each tool's argument model with pydantic's default
+    extra="ignore", so a misspelled or nonexistent parameter (e.g. loki_query's
+    nonexistent `start`) was silently discarded and the call ran with defaults
+    (found 2026-12-04: `start: "7d"` quietly searched 1 h). Swap in a subclass
+    with extra="forbid" so the caller gets "Extra inputs are not permitted"
+    naming the bad field, and advertise additionalProperties: false.
+    """
+    tool = mcp._tool_manager.get_tool(name)
+    if tool is None:  # pragma: no cover - registration failed upstream
+        return
+    base = tool.fn_metadata.arg_model
+    strict = type(
+        base.__name__,
+        (base,),
+        {"model_config": {**base.model_config, "extra": "forbid"}, "__module__": base.__module__},
+    )
+    tool.fn_metadata.arg_model = strict
+    tool.parameters = strict.model_json_schema(by_alias=True)
+
+
 def _tool(fn):
     if _ENABLED_TOOLS is None or fn.__name__ in _ENABLED_TOOLS:
-        return mcp.tool()(_with_output_redaction(fn))
+        registered = mcp.tool()(_with_output_redaction(fn))
+        _forbid_extra_args(fn.__name__)
+        return registered
     return fn
 
 
@@ -2806,8 +2831,49 @@ def loki_query(
         resp.raise_for_status()
         data = resp.json()
 
+        payload = data.get("data", {})
+        results = payload.get("result", [])
+
+        # Metric queries (count_over_time, sum by (...), rate, unwrap ...) come
+        # back as resultType "matrix": one series per label set, each with
+        # [ts, value] points. Flattening those into "lines" dropped the labels,
+        # so `sum by (device)` returned unlabeled numbers (found 2026-12-04).
+        if payload.get("resultType") == "matrix":
+            series = []
+            for s in results:
+                points = [{"ts": int(float(ts)), "value": v} for ts, v in s.get("values", [])]
+                points.sort(key=lambda p: p["ts"], reverse=True)
+                series.append({
+                    "labels": s.get("metric", {}),
+                    "latest": points[0]["value"] if points else None,
+                    "latest_ts": points[0]["ts"] if points else None,
+                    "points": points[:limit],
+                })
+            # A series whose newest point is older than the query's last step has
+            # no samples in the most recent range window, i.e. its events aged
+            # out. With count_over_time(...[7d]) over since=7d the earliest steps
+            # look back ~14 d, so such a series reports old events (found
+            # 2026-12-04: a 'set' series from 11-26 showed up in a 7-day count).
+            newest = max((x["latest_ts"] for x in series if x["latest_ts"] is not None), default=None)
+            for x in series:
+                x["stale"] = x["latest_ts"] is not None and newest is not None and x["latest_ts"] < newest
+            def _num(v):
+                try:
+                    return float(v)
+                except (TypeError, ValueError):
+                    return float("-inf")
+            series.sort(key=lambda x: _num(x["latest"]), reverse=True)
+            return {"ok": True, "query": logql, "since": since, "result_type": "matrix",
+                    "series_count": len(series), "series": series,
+                    "note": "Metric query: one entry per label set, newest point first. "
+                            "'latest' is the series' most recent step value; for a range "
+                            "total like count_over_time(...[7d]) that's the window figure "
+                            "ONLY if stale is false. stale=true means the series has no "
+                            "samples in the latest window (its events are older than the "
+                            "range, up to since + range ago); ignore it for current counts."}
+
         lines = []
-        for stream in data.get("data", {}).get("result", []):
+        for stream in results:
             for ts, line in stream.get("values", []):
                 lines.append({"ts": ts, "line": line})
         lines.sort(key=lambda x: x["ts"], reverse=True)
