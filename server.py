@@ -642,6 +642,22 @@ def _proxmox_wait_task(node_cfg: dict, upid: str, timeout: int = 60) -> dict:
     return {"finished": False, "ok": False, "error": f"Task did not complete within {timeout}s"}
 
 
+def _proxmox_guest_type(node_cfg: dict, vmid: int) -> str:
+    """Return 'qemu' or 'lxc' for a guest on this node, or raise ValueError.
+
+    Ask first, don't guess: Proxmox *accepts* POST /qemu/{vmid}/status/... for a
+    container and returns a UPID, and only the task fails ("unable to find
+    configuration file for VM 101", 2026-10-30), so a try-qemu-then-lxc
+    fallback keyed on the POST raising never fires.
+    """
+    node = node_cfg["node"]
+    for vm_type in ("qemu", "lxc"):
+        resp = _proxmox_api(node_cfg, "GET", f"/nodes/{node}/{vm_type}")
+        if any(int(g.get("vmid", -1)) == int(vmid) for g in resp.get("data", [])):
+            return vm_type
+    raise ValueError(f"VMID {vmid} not found on node {node} (neither a VM nor a container)")
+
+
 # ---------------------------------------------------------------------------
 # Tools — Host discovery
 # ---------------------------------------------------------------------------
@@ -2684,12 +2700,8 @@ def proxmox_vm_start(host: str, vmid: int, confirmed: bool = False) -> dict:
     try:
         node_cfg = _resolve_proxmox_node(host)
         node = node_cfg["node"]
-        vm_type = "qemu"
-        try:
-            resp = _proxmox_api(node_cfg, "POST", f"/nodes/{node}/qemu/{vmid}/status/start")
-        except _requests.RequestException:
-            vm_type = "lxc"
-            resp = _proxmox_api(node_cfg, "POST", f"/nodes/{node}/lxc/{vmid}/status/start")
+        vm_type = _proxmox_guest_type(node_cfg, vmid)
+        resp = _proxmox_api(node_cfg, "POST", f"/nodes/{node}/{vm_type}/{vmid}/status/start")
         upid = resp.get("data", "")
         task_result = _proxmox_wait_task(node_cfg, upid, timeout=120)
         return {
@@ -2736,12 +2748,8 @@ def proxmox_vm_stop(host: str, vmid: int, confirmed: bool = False) -> dict:
     try:
         node_cfg = _resolve_proxmox_node(host)
         node = node_cfg["node"]
-        vm_type = "qemu"
-        try:
-            resp = _proxmox_api(node_cfg, "POST", f"/nodes/{node}/qemu/{vmid}/status/shutdown")
-        except _requests.RequestException:
-            vm_type = "lxc"
-            resp = _proxmox_api(node_cfg, "POST", f"/nodes/{node}/lxc/{vmid}/status/shutdown")
+        vm_type = _proxmox_guest_type(node_cfg, vmid)
+        resp = _proxmox_api(node_cfg, "POST", f"/nodes/{node}/{vm_type}/{vmid}/status/shutdown")
         upid = resp.get("data", "")
         task_result = _proxmox_wait_task(node_cfg, upid, timeout=180)
         return {
