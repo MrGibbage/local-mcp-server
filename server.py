@@ -4082,7 +4082,8 @@ def ha_list_repairs(include_ignored: bool = False) -> dict:
 _HA_WS_DENY_PREFIXES = (
     "auth/", "config/auth", "application_credentials/", "cloud/", "backup/",
     "hassio/", "supervisor/", "call_service", "execute_script", "fire_event",
-    "subscribe_", "unsubscribe_", "config_entries/subentries", "config_entries/flow",
+    "subscribe_", "unsubscribe_", "config_entries/flow",
+    "config_entries/subentries/flow",
 )
 
 

@@ -75,7 +75,7 @@ def test_unlisted_type_refused_and_lists_allowlist(ws):
     "config/auth_provider/homeassistant/create", "application_credentials/list",
     "cloud/status", "backup/info", "hassio/update/addon", "supervisor/api",
     "call_service", "execute_script", "fire_event", "subscribe_events",
-    "config_entries/flow/progress",
+    "config_entries/flow/progress", "config_entries/subentries/flow",
 ])
 def test_denied_families_refused_even_if_allowlisted(ws, bad):
     sent, _, cfg = ws
@@ -139,3 +139,13 @@ def test_ha_list_repairs_still_uses_helper(ws):
     r = server.ha_list_repairs()
     assert r["ok"] is True and r["count"] == 1
     assert sent[-1][0] == "repairs/list_issues"
+
+
+def test_subentry_delete_allowed_when_listed(ws):
+    # 2026-12-20: Battery Notes attaches per-device subentries; deleting one is
+    # admin cleanup, not a credential path (only *flows* are denied).
+    sent, _, cfg = ws
+    cfg["api_services"]["homeassistant"]["ws_allowlist"] = {"write": ["config_entries/subentries/delete"]}
+    r = server.ha_ws_call("config_entries/subentries/delete",
+                          {"entry_id": "e", "subentry_id": "s"}, confirmed=True)
+    assert r["ok"] is True and sent == [("config_entries/subentries/delete", {"entry_id": "e", "subentry_id": "s"})]

@@ -168,6 +168,7 @@ api_services:
         - config/entity_registry/update
         - config/device_registry/update
         - config/device_registry/remove_config_entry
+        - config_entries/subentries/delete
 
   # --- Radarr (custom header auth) ---
   radarr:
