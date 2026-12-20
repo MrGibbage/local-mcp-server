@@ -4013,6 +4013,32 @@ def ha_list_automations() -> dict:
         return {"ok": False, "error": str(exc)}
 
 
+def _ha_ws(msg_type: str, payload: Optional[dict] = None) -> dict:
+    """Send one command over the HA websocket API and return the raw reply.
+
+    Opens a fresh connection per call (auth_required -> auth -> command), which
+    is plenty for interactive admin use. Raises ValueError on misconfiguration
+    or failed auth; websockets' own exceptions propagate for the caller to wrap.
+    """
+    from websockets.sync.client import connect
+
+    svc = _load_config().get("api_services", {}).get("homeassistant", {})
+    base_url = svc.get("base_url", "").rstrip("/")
+    token = os.environ.get("HA_TOKEN", "")
+    if not base_url or not token:
+        raise ValueError("homeassistant.base_url or HA_TOKEN not configured")
+    ws_url = base_url.replace("https://", "wss://").replace("http://", "ws://") + "/websocket"
+    # max_size: the full entity registry list is >1 MiB (websockets' default
+    # limit, which killed the first live config/entity_registry/list call).
+    with connect(ws_url, open_timeout=10, close_timeout=5, max_size=32 * 1024 * 1024) as ws:
+        ws.recv(timeout=10)  # auth_required
+        ws.send(json.dumps({"type": "auth", "access_token": token}))
+        if json.loads(ws.recv(timeout=10)).get("type") != "auth_ok":
+            raise ValueError("HA websocket auth failed")
+        ws.send(json.dumps({**(payload or {}), "id": 1, "type": msg_type}))
+        return json.loads(ws.recv(timeout=15))
+
+
 @_tool
 def ha_list_repairs(include_ignored: bool = False) -> dict:
     """
@@ -4029,21 +4055,7 @@ def ha_list_repairs(include_ignored: bool = False) -> dict:
         include_ignored: Also return issues the user has ignored/dismissed.
     """
     try:
-        from websockets.sync.client import connect
-
-        svc = _load_config().get("api_services", {}).get("homeassistant", {})
-        base_url = svc.get("base_url", "").rstrip("/")
-        token = os.environ.get("HA_TOKEN", "")
-        if not base_url or not token:
-            raise ValueError("homeassistant.base_url or HA_TOKEN not configured")
-        ws_url = base_url.replace("https://", "wss://").replace("http://", "ws://") + "/websocket"
-        with connect(ws_url, open_timeout=10, close_timeout=5) as ws:
-            ws.recv(timeout=10)  # auth_required
-            ws.send(json.dumps({"type": "auth", "access_token": token}))
-            if json.loads(ws.recv(timeout=10)).get("type") != "auth_ok":
-                return {"ok": False, "error": "HA websocket auth failed"}
-            ws.send(json.dumps({"id": 1, "type": "repairs/list_issues"}))
-            resp = json.loads(ws.recv(timeout=15))
+        resp = _ha_ws("repairs/list_issues")
         if not resp.get("success"):
             return {"ok": False, "error": str(resp.get("error"))}
         keep = ("domain", "issue_id", "severity", "created", "is_fixable",
@@ -4059,6 +4071,107 @@ def ha_list_repairs(include_ignored: bool = False) -> dict:
         return {"ok": False, "error": str(exc)}
     except Exception as exc:  # websockets raises its own exception types
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+# Websocket command types ha_ws_call refuses even if config.yaml's
+# ws_allowlist names them. The allowlist is the real gate; this is the
+# backstop for the families that hand out credentials (auth tokens, OAuth
+# client secrets, cloud/backup), reach the Supervisor (add-on options hold
+# secrets, and it can run anything), or duplicate tools that already have
+# their own gate (ha_call_service). subscribe_* would never return.
+_HA_WS_DENY_PREFIXES = (
+    "auth/", "config/auth", "application_credentials/", "cloud/", "backup/",
+    "hassio/", "supervisor/", "call_service", "execute_script", "fire_event",
+    "subscribe_", "unsubscribe_", "config_entries/subentries", "config_entries/flow",
+)
+
+
+def _ha_ws_type_class(msg_type: str) -> str:
+    """'read', 'write', or raise ValueError if the type isn't allowed."""
+    if not msg_type or msg_type == "auth" or msg_type.startswith(_HA_WS_DENY_PREFIXES):
+        raise ValueError(f"Websocket type '{msg_type}' is permanently denied by ha_ws_call.")
+    allow = (
+        _load_config().get("api_services", {}).get("homeassistant", {}).get("ws_allowlist") or {}
+    )
+    if msg_type in (allow.get("read") or []):
+        return "read"
+    if msg_type in (allow.get("write") or []):
+        return "write"
+    raise ValueError(
+        f"Websocket type '{msg_type}' is not on api_services.homeassistant.ws_allowlist "
+        f"in config.yaml. Allowed read: {allow.get('read') or []}; "
+        f"write: {allow.get('write') or []}."
+    )
+
+
+@_tool
+def ha_ws_call(
+    type: str,
+    payload: Optional[dict] = None,
+    confirmed: bool = False,
+    contains: Optional[str] = None,
+    max_items: int = 100,
+) -> dict:
+    """
+    Run an allowlisted Home Assistant websocket command: the admin API behind
+    Settings (entity/device/area registries, config entries, labels...), which
+    the REST API doesn't cover.
+
+    The allowed types live in config.yaml under
+    api_services.homeassistant.ws_allowlist (read: / write:), hot-reloaded.
+    An unlisted type is refused with the current list. Write types need
+    confirmed=True, set only after the user approved that specific change in
+    the current conversation. Credential-bearing families (auth*, cloud/,
+    backup/, application_credentials/, hassio/) are refused outright.
+
+    Common uses:
+      rename an entity id   type="config/entity_registry/update",
+                            payload={"entity_id": "switch.old", "new_entity_id": "switch.new"}
+      set a friendly name   same type, payload={"entity_id": ..., "name": "Shown name"}
+      look up registry rows type="config/entity_registry/list", contains="garage"
+
+    Args:
+        type: Websocket message type, e.g. "config/entity_registry/update".
+        payload: The message's other fields (not "id"/"type").
+        confirmed: Required True for write types.
+        contains: For list results, keep only items whose JSON contains this
+            text (case-insensitive). Ignored for non-list results.
+        max_items: For list results, return at most this many (default 100).
+    """
+    try:
+        cls = _ha_ws_type_class(type)
+        payload = dict(payload or {})
+        if "id" in payload or "type" in payload:
+            raise ValueError("payload must not set 'id' or 'type'; pass type as its own argument.")
+        _check_no_redaction_markers(payload, "payload")
+        if cls == "write" and not confirmed:
+            return {
+                "ok": False,
+                "error": (
+                    f"'{type}' changes Home Assistant config. Set confirmed=True only "
+                    "after the user explicitly approves this change in the current conversation."
+                ),
+                "type": type,
+            }
+        resp = _ha_ws(type, payload)
+        if not resp.get("success"):
+            return {"ok": False, "type": type, "error": resp.get("error")}
+        result = resp.get("result")
+        out: dict = {"ok": True, "type": type}
+        if isinstance(result, list):
+            if contains:
+                needle = contains.lower()
+                result = [r for r in result if needle in json.dumps(r, default=str).lower()]
+            out["total"] = len(result)
+            limit = max(1, int(max_items))
+            out["truncated"] = len(result) > limit
+            result = result[:limit]
+        out["result"] = result
+        return out
+    except ValueError as exc:
+        return {"ok": False, "type": type, "error": str(exc)}
+    except Exception as exc:  # websockets raises its own exception types
+        return {"ok": False, "type": type, "error": f"{exc.__class__.__name__}: {exc}"}
 
 
 @_tool

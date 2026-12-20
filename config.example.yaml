@@ -157,6 +157,16 @@ api_services:
   # --- Home Assistant — used by all ha_* tools. Token from env: HA_TOKEN ---
   homeassistant:
     base_url: http://192.168.1.105:8123
+    # ha_ws_call: websocket admin commands (exact type match). read needs no
+    # confirmation; write needs confirmed=True. auth*/cloud/backup/hassio/
+    # application_credentials are hard-denied in server.py regardless.
+    ws_allowlist:
+      read:
+        - config/entity_registry/list
+        - config_entries/get
+      write:
+        - config/entity_registry/update
+        - config/device_registry/update
 
   # --- Radarr (custom header auth) ---
   radarr:

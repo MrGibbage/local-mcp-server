@@ -101,6 +101,7 @@ rather than retried on every call — see [configuration.md](configuration.md).
 | `ha_render_template` | Render a Jinja template |
 | `ha_list_automations` / `ha_trigger_automation` | List / fire automations |
 | `ha_list_repairs` | Live Repairs list (websocket, read-only) — not the stale `.storage` registry file |
+| `ha_ws_call` | Allowlisted websocket admin commands (`api_services.homeassistant.ws_allowlist`, hot-reloaded): entity/device/area/label registries, config entries. Renaming an entity id = `config/entity_registry/update` with `new_entity_id`. Write types need `confirmed=True`; auth/cloud/backup/hassio/application_credentials hard-denied. 8090 only |
 | `ha_call_service` | Call any HA service |
 | `ha_light_control` | Scoped, whitelisted light control |
 
