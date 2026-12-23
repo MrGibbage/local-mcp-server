@@ -179,6 +179,8 @@ api_services:
     post_allowlist:           # POST denied unless the path is listed here
       - /command              # trigger rescan, refresh, search
       - /movie/editor         # bulk edit (tag/monitor only)
+      - /release$             # trailing '$' = exact match only: grab a searched
+                              # release, but not /release/push (arbitrary URL)
 
   # --- SABnzbd (query_param auth) ---
   sabnzbd:

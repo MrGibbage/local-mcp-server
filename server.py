@@ -4809,6 +4809,19 @@ def homelab_api_get(service: str, path: str, params: Optional[dict] = None) -> d
         return {"ok": False, "error": f"Request failed: {exc}"}
 
 
+def _post_path_allowed(path: str, entry: str) -> bool:
+    """Match one post_allowlist entry.
+
+    Default: exact path or a '/'-bounded prefix (/movie/editor also allows
+    /movie/editor/x). An entry ending in '$' is exact-only: '/release$' allows
+    POST /release (grab a searched release) but NOT /release/push (inject an
+    arbitrary download URL). Added 2026-12-23.
+    """
+    if entry.endswith("$"):
+        return path == entry[:-1]
+    return path == entry or path.startswith(entry.rstrip("/") + "/")
+
+
 @_tool
 def homelab_api_post(service: str, path: str, body: Optional[dict] = None) -> dict:
     """
@@ -4835,9 +4848,7 @@ def homelab_api_post(service: str, path: str, body: Optional[dict] = None) -> di
                 "error": f"POST is not configured for service '{service}'. No post_allowlist defined.",
             }
         path, note = _api_normalize_path(cfg["base_url"], path)
-        if not any(
-            path == entry or path.startswith(entry.rstrip("/") + "/") for entry in allowlist
-        ):
+        if not any(_post_path_allowed(path, entry) for entry in allowlist):
             return {
                 "ok": False,
                 "error": (
