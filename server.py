@@ -2934,14 +2934,123 @@ def _caddy_parse_destination(to_destination: str) -> tuple[str, str, str]:
     return http_tls, to_domain, to_port
 
 
+# ---------------------------------------------------------------------------
+# Route snapshots for the weekly SITREP (§14)
+# ---------------------------------------------------------------------------
+# The SITREP diffs three snapshots in the homelab-status repo every week. Until
+# 2026-12-25 Claude transcribed this tool output into them by hand, so a dropped
+# or garbled line read as route drift. With save_snapshot=True the list tool
+# writes the normalized file itself.
+#
+# Fixed file names in one fixed directory, and no caller-supplied path, so these
+# read-only tools don't become a file-write primitive. Only the main homelab-mcp
+# instance mounts the directory; elsewhere save_snapshot returns an error and the
+# listing still works.
+_SNAPSHOT_DIR = os.environ.get("SNAPSHOT_DIR", "/snapshots")
+_SNAPSHOT_FILES = {
+    "caddy": "routes-caddy.json",
+    "cf_tunnel": "routes-cf-tunnel.json",
+    "cf_access": "access-cf.json",
+}
+
+
+def _snapshot_caddy(routes: list[dict]) -> list[dict]:
+    """from_domain, backend(s), enabled. No UUIDs: they'd make every diff noisy."""
+    rows = [
+        {
+            "from_domain": r.get("from_domain", ""),
+            "backend": ", ".join(b.get("backend", "") for b in r.get("backends", [])),
+            "enabled": bool(r.get("enabled")),
+        }
+        for r in routes
+    ]
+    return sorted(rows, key=lambda x: x["from_domain"])
+
+
+def _snapshot_cf_tunnel(routes: list[dict]) -> list[dict]:
+    rows = [{"hostname": r.get("hostname", ""), "service": r.get("service", "")} for r in routes]
+    return sorted(rows, key=lambda x: x["hostname"])
+
+
+def _access_identity(rule: dict) -> str:
+    """One include rule as a short label: an email, 'everyone', '@domain', 'group:<id>'."""
+    if not isinstance(rule, dict) or not rule:
+        return "?"
+    kind, val = next(iter(rule.items()))
+    val = val if isinstance(val, dict) else {}
+    if kind == "email":
+        return val.get("email", "?")
+    if kind == "everyone":
+        return "everyone"
+    if kind == "email_domain":
+        return "@" + val.get("domain", "?")
+    if kind == "group":
+        return "group:" + val.get("id", "?")
+    return kind
+
+
+def _snapshot_cf_access(apps: list[dict]) -> list[dict]:
+    """name, primary domain, a one-line policy summary, and secondary
+    destinations (other_domains, only when there are any: SITREP §14 must check
+    them before calling a hostname ungated)."""
+    rows = []
+    for a in apps:
+        row = {
+            "name": a.get("name") or "",
+            "domain": a.get("domain") or "",
+            "policy": "; ".join(
+                f"{p.get('decision')} {','.join(_access_identity(i) for i in (p.get('include') or []))}"
+                for p in (a.get("policies") or [])
+            ),
+        }
+        if a.get("other_domains"):
+            row["other_domains"] = sorted(a["other_domains"])
+        rows.append(row)
+    return sorted(rows, key=lambda x: (x["name"], x["domain"]))
+
+
+def _save_snapshot(kind: str, rows: list[dict]) -> dict:
+    import hashlib
+    import tempfile
+
+    name = _SNAPSHOT_FILES[kind]
+    if not os.path.isdir(_SNAPSHOT_DIR):
+        return {"saved": False, "error": f"snapshot directory {_SNAPSHOT_DIR} isn't mounted in this instance"}
+    text = json.dumps(rows, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    fd, tmp = tempfile.mkstemp(dir=_SNAPSHOT_DIR, prefix=".snapshot-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, 0o664)
+        os.replace(tmp, os.path.join(_SNAPSHOT_DIR, name))  # replaces a symlink, never follows it
+    except OSError as exc:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return {"saved": False, "error": f"couldn't write {name}: {exc.strerror or exc}"}
+    return {
+        "saved": True,
+        "file": f"snapshots/{name}",
+        "entries": len(rows),
+        "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()[:12],
+    }
+
+
 @_tool
-def caddy_list_routes() -> dict:
+def caddy_list_routes(save_snapshot: bool = False) -> dict:
     """
     List all Caddy reverse proxy routes configured on OPNsense.
 
     Joins the reverse-proxy domain entries with their handle (backend) entries
     to return each route's UUID, from_domain, backend address, enabled state,
     and description.
+
+    Args:
+        save_snapshot: Also write the normalized list (from_domain, backend,
+            enabled; sorted, no UUIDs) to the weekly SITREP's
+            homelab-status/snapshots/routes-caddy.json. Fixed file name; only
+            the main homelab-mcp instance has the directory.
     """
     try:
         rev_data = _opnsense_api(
@@ -2980,7 +3089,10 @@ def caddy_list_routes() -> dict:
                 "description": r.get("description", ""),
                 "backends": backends,
             })
-        return {"ok": True, "routes": routes, "count": len(routes)}
+        out = {"ok": True, "routes": routes, "count": len(routes)}
+        if save_snapshot:
+            out["snapshot"] = _save_snapshot("caddy", _snapshot_caddy(routes))
+        return out
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
     except _requests.RequestException as exc:
@@ -3301,12 +3413,18 @@ def _cf_put_tunnel_config(account_id: str, tunnel_id: str, headers: dict, config
 
 
 @_tool
-def cloudflare_list_tunnel_routes() -> dict:
+def cloudflare_list_tunnel_routes(save_snapshot: bool = False) -> dict:
     """
     List all ingress routes configured in the Cloudflare Tunnel.
 
     Returns each route's public hostname and backend service URL. The
     catch-all rule (no hostname) is excluded from the results.
+
+    Args:
+        save_snapshot: Also write the normalized list (hostname, service;
+            sorted) to the weekly SITREP's
+            homelab-status/snapshots/routes-cf-tunnel.json. Fixed file name;
+            only the main homelab-mcp instance has the directory.
     """
     try:
         account_id, tunnel_id, headers = _cf_tunnel_cfg()
@@ -3321,7 +3439,10 @@ def cloudflare_list_tunnel_routes() -> dict:
             for rule in ingress
             if rule.get("hostname")
         ]
-        return {"ok": True, "routes": routes, "count": len(routes)}
+        out = {"ok": True, "routes": routes, "count": len(routes)}
+        if save_snapshot:
+            out["snapshot"] = _save_snapshot("cf_tunnel", _snapshot_cf_tunnel(routes))
+        return out
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
     except _requests.RequestException as exc:
@@ -3440,7 +3561,7 @@ def _cf_access_app_hostnames(app: dict) -> list[str]:
 
 
 @_tool
-def cloudflare_list_access_policies() -> dict:
+def cloudflare_list_access_policies(save_snapshot: bool = False) -> dict:
     """
     List all Cloudflare Access applications and their associated policies.
 
@@ -3449,6 +3570,12 @@ def cloudflare_list_access_policies() -> dict:
     non-primary ones also in `other_domains`), session duration, and a
     summary of its allow/block policies including which identities are
     permitted.
+
+    Args:
+        save_snapshot: Also write the normalized list (name, domain,
+            other_domains, one-line policy summary; sorted, no IDs) to the
+            weekly SITREP's homelab-status/snapshots/access-cf.json. Fixed
+            file name; only the main homelab-mcp instance has the directory.
     """
     try:
         account_id, headers = _cf_access_cfg()
@@ -3492,7 +3619,10 @@ def cloudflare_list_access_policies() -> dict:
                 "policies": policies,
             })
 
-        return {"ok": True, "apps": apps, "count": len(apps)}
+        out = {"ok": True, "apps": apps, "count": len(apps)}
+        if save_snapshot:
+            out["snapshot"] = _save_snapshot("cf_access", _snapshot_cf_access(apps))
+        return out
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
     except _requests.RequestException as exc:
