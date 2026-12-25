@@ -4217,6 +4217,36 @@ def ha_trigger_automation(automation_id: str, confirmed: bool = False) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def _api_timeout(cfg: dict) -> float:
+    """Read timeout for a proxied API call: the service's optional `timeout`
+    (seconds, clamped to 1-120), else 15. Added 2026-12-23/25: Radarr's
+    POST /release fetches the NZB from the indexer before answering and took
+    longer than 15 s, so the proxy reported a failure for grabs that succeeded."""
+    try:
+        t = float(cfg.get("timeout", 15))
+    except (TypeError, ValueError):
+        return 15.0
+    return min(max(t, 1.0), 120.0)
+
+
+def _api_write_failure(exc: Exception) -> dict:
+    """Error result for a failed POST/PUT/PATCH/DELETE. A read timeout means the
+    request was sent and the upstream may already have applied it, so say so:
+    a blind retry can duplicate the action (e.g. grab the same release twice)."""
+    import requests as _rq
+    if isinstance(exc, _rq.exceptions.ReadTimeout):
+        return {
+            "ok": False,
+            "error": f"Request failed: {exc}",
+            "maybe_applied": True,
+            "note": (
+                "The request was sent but no response arrived in time. The service may "
+                "still have applied it: check its state (e.g. the queue) before retrying."
+            ),
+        }
+    return {"ok": False, "error": f"Request failed: {exc}"}
+
+
 def _api_svc_cfg(service: str) -> dict:
     """Resolve config for a named api_service. Raises ValueError on misconfiguration."""
     services = _load_config().get("api_services", {})
@@ -4798,7 +4828,7 @@ def homelab_api_get(service: str, path: str, params: Optional[dict] = None) -> d
     try:
         cfg = _api_svc_cfg(service)
         url, headers, resolved_params, note = _api_build_request(cfg, path, params)
-        resp = _requests.get(url, headers=headers, params=resolved_params, timeout=15, verify=False)
+        resp = _requests.get(url, headers=headers, params=resolved_params, timeout=_api_timeout(cfg), verify=False)
         result = _api_parse_response(cfg, resp)
         if note:
             result["note"] = note
@@ -4859,7 +4889,7 @@ def homelab_api_post(service: str, path: str, body: Optional[dict] = None) -> di
         url, headers, resolved_params, _note = _api_build_request(cfg, path, {})
         headers["Content-Type"] = "application/json"
         resp = _requests.post(
-            url, headers=headers, params=resolved_params, json=body or {}, timeout=15, verify=False
+            url, headers=headers, params=resolved_params, json=body or {}, timeout=_api_timeout(cfg), verify=False
         )
         result = _api_parse_response(cfg, resp)
         if note:
@@ -4868,7 +4898,7 @@ def homelab_api_post(service: str, path: str, body: Optional[dict] = None) -> di
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
     except Exception as exc:
-        return {"ok": False, "error": f"Request failed: {exc}"}
+        return _api_write_failure(exc)
 
 
 @_tool
@@ -4923,15 +4953,15 @@ def homelab_api_mutate(
             if body is None:
                 headers.pop("Content-Type", None)
             resp = _requests.delete(
-                url, headers=headers, params=resolved_params, timeout=15, verify=False, **extra
+                url, headers=headers, params=resolved_params, timeout=_api_timeout(cfg), verify=False, **extra
             )
         elif method == "PUT":
             resp = _requests.put(
-                url, headers=headers, params=resolved_params, json=body or {}, timeout=15, verify=False
+                url, headers=headers, params=resolved_params, json=body or {}, timeout=_api_timeout(cfg), verify=False
             )
         else:
             resp = _requests.patch(
-                url, headers=headers, params=resolved_params, json=body or {}, timeout=15, verify=False
+                url, headers=headers, params=resolved_params, json=body or {}, timeout=_api_timeout(cfg), verify=False
             )
         result = _api_parse_response(cfg, resp)
         if note:
@@ -4940,7 +4970,7 @@ def homelab_api_mutate(
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
     except Exception as exc:
-        return {"ok": False, "error": f"Request failed: {exc}"}
+        return _api_write_failure(exc)
 
 
 # ---------------------------------------------------------------------------
